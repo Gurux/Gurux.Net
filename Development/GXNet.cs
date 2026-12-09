@@ -26,6 +26,7 @@
 // --------------------------------------------------------------------------
 
 using Gurux.Net.Enums;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -159,6 +160,9 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
     public int WaitTime { get; set; } = 60000;
     /// <summary>Gets or sets the maximum admitted TCP clients; zero allows an unlimited number.</summary>
     public int MaxClientCount { get; set; }
+    /// <summary>Gets or sets the TCP server listen backlog; zero uses the operating system limit (somaxconn).</summary>
+    /// <remarks>Raise it, or use zero, when many clients connect at the same moment, so they are queued instead of refused.</remarks>
+    public int ListenBacklog { get; set; } = 128;
     /// <summary>Gets or sets whether operating-system TCP keepalive probes are enabled on clients and accepted connections.</summary>
     public bool EnableTcpKeepAlive { get; set; } = true;
     /// <summary>Gets or sets the positive idle time in seconds before the first TCP keepalive probe, where supported.</summary>
@@ -274,6 +278,7 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
             {
                 pending.Bind(new IPEndPoint(address, Port));
                 if (Protocol == NetworkType.Tcp) { pending.Listen(128); }
+                if (Protocol == NetworkType.Tcp) { if (ListenBacklog == 0) { pending.Listen(); } else { pending.Listen(ListenBacklog); } }
             }
             else { await pending.ConnectAsync(new IPEndPoint(address, Port), attempt.Token).ConfigureAwait(false); }
             lock (_admission)
@@ -411,15 +416,39 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
     async Task ReceiveLoop(Socket source, Peer? peer, long currentGeneration, CancellationToken token)
     {
         byte[] buffer = new byte[65536];
+        // A datagram must be read whole, so UDP keeps one buffer. TCP waits for data without a
+        // buffer and rents one only to copy the data out, so idle clients hold no receive buffer.
+        byte[]? datagramBuffer = Protocol == NetworkType.Udp ? new byte[65536] : null;
         try
         {
             while (!token.IsCancellationRequested)
             {
                 int count; string? sender;
                 if (Protocol == NetworkType.Udp && Server)
+                int count; string? sender; byte[] data;
+                if (datagramBuffer != null && Server)
                 {
                     var result = await source.ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(UseIPv6 ? IPAddress.IPv6Any : IPAddress.Any, 0), token).ConfigureAwait(false);
+                    var result = await source.ReceiveFromAsync(datagramBuffer, SocketFlags.None, new IPEndPoint(UseIPv6 ? IPAddress.IPv6Any : IPAddress.Any, 0), token).ConfigureAwait(false);
                     count = result.ReceivedBytes; sender = result.RemoteEndPoint.ToString();
+                    data = datagramBuffer.AsSpan(0, count).ToArray();
+                }
+                else if (datagramBuffer != null)
+                {
+                    count = await source.ReceiveAsync(datagramBuffer, SocketFlags.None, token).ConfigureAwait(false); sender = source.RemoteEndPoint?.ToString();
+                    data = datagramBuffer.AsSpan(0, count).ToArray();
+                }
+                else
+                {
+                    await source.ReceiveAsync(Memory<byte>.Empty, SocketFlags.None, token).ConfigureAwait(false);
+                    var buffer = ArrayPool<byte>.Shared.Rent(65536);
+                    try
+                    {
+                        count = await source.ReceiveAsync(buffer, SocketFlags.None, token).ConfigureAwait(false);
+                        data = buffer.AsSpan(0, count).ToArray();
+                    }
+                    finally { ArrayPool<byte>.Shared.Return(buffer); }
+                    sender = peer?.Address ?? source.RemoteEndPoint?.ToString(); if (count == 0) { break; }
                 }
                 else { count = await source.ReceiveAsync(buffer, SocketFlags.None, token).ConfigureAwait(false); sender = peer?.Address ?? source.RemoteEndPoint?.ToString(); if (count == 0 && Protocol == NetworkType.Tcp) { break; } }
                 byte[] data = buffer.AsSpan(0, count).ToArray();
@@ -505,6 +534,7 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
             if (peer.Removed != 0) { return; }
             peer.Removed = 1;
             _clients.TryRemove(peer.Address, out _); peer.Socket.Dispose();
+            _clients.TryRemove(new KeyValuePair<string, Peer>(peer.Address, peer)); peer.Socket.Dispose();
             peer.PacketBuffer.Close();
             child = peer.Attached;
         }
