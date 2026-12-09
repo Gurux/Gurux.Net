@@ -277,7 +277,6 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
             if (Server)
             {
                 pending.Bind(new IPEndPoint(address, Port));
-                if (Protocol == NetworkType.Tcp) { pending.Listen(128); }
                 if (Protocol == NetworkType.Tcp) { if (ListenBacklog == 0) { pending.Listen(); } else { pending.Listen(ListenBacklog); } }
             }
             else { await pending.ConnectAsync(new IPEndPoint(address, Port), attempt.Token).ConfigureAwait(false); }
@@ -415,7 +414,6 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
     /// <returns>A task completing after receive and cleanup finish.</returns>
     async Task ReceiveLoop(Socket source, Peer? peer, long currentGeneration, CancellationToken token)
     {
-        byte[] buffer = new byte[65536];
         // A datagram must be read whole, so UDP keeps one buffer. TCP waits for data without a
         // buffer and rents one only to copy the data out, so idle clients hold no receive buffer.
         byte[]? datagramBuffer = Protocol == NetworkType.Udp ? new byte[65536] : null;
@@ -423,12 +421,9 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
         {
             while (!token.IsCancellationRequested)
             {
-                int count; string? sender;
-                if (Protocol == NetworkType.Udp && Server)
                 int count; string? sender; byte[] data;
                 if (datagramBuffer != null && Server)
                 {
-                    var result = await source.ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(UseIPv6 ? IPAddress.IPv6Any : IPAddress.Any, 0), token).ConfigureAwait(false);
                     var result = await source.ReceiveFromAsync(datagramBuffer, SocketFlags.None, new IPEndPoint(UseIPv6 ? IPAddress.IPv6Any : IPAddress.Any, 0), token).ConfigureAwait(false);
                     count = result.ReceivedBytes; sender = result.RemoteEndPoint.ToString();
                     data = datagramBuffer.AsSpan(0, count).ToArray();
@@ -450,8 +445,6 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
                     finally { ArrayPool<byte>.Shared.Return(buffer); }
                     sender = peer?.Address ?? source.RemoteEndPoint?.ToString(); if (count == 0) { break; }
                 }
-                else { count = await source.ReceiveAsync(buffer, SocketFlags.None, token).ConfigureAwait(false); sender = peer?.Address ?? source.RemoteEndPoint?.ToString(); if (count == 0 && Protocol == NetworkType.Tcp) { break; } }
-                byte[] data = buffer.AsSpan(0, count).ToArray();
                 if (peer != null && Volatile.Read(ref peer.Removed) != 0) { break; }
                 if (peer != null && Volatile.Read(ref peer.Attached) is GXNet child) { AddBytesReceived(count); child.PublishReceived(data, sender); }
                 else if (Protocol == NetworkType.Udp)
@@ -533,7 +526,6 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
         {
             if (peer.Removed != 0) { return; }
             peer.Removed = 1;
-            _clients.TryRemove(peer.Address, out _); peer.Socket.Dispose();
             _clients.TryRemove(new KeyValuePair<string, Peer>(peer.Address, peer)); peer.Socket.Dispose();
             peer.PacketBuffer.Close();
             child = peer.Attached;
