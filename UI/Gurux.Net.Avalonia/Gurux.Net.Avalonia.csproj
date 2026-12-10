@@ -7,7 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Shared/HostAddressState.cs" Link="HostAddressState.cs" />
-    <PackageReference Include="Avalonia" Version="12.1.6" />
+    <PackageReference Include="Avalonia" Version="12.2.1" />
     <ProjectReference Include="../../Development/Gurux.Net.csproj" />
 
     <None Include="README.md" Pack="true" PackagePath="/" />
@@ -27,6 +27,6 @@
     <EmbeddedResource Remove="Tests/**;tests/**" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Gurux.Common" Version="9.0.2611.1802" />
+    <PackageReference Include="Gurux.Common" Version="9.0.2612.1001" />
   </ItemGroup>
 </Project>

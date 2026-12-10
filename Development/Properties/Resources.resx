@@ -152,4 +152,5 @@
   <data name="InvalidKeepAliveIdle" xml:space="preserve"><value>The TCP keepalive idle time must be greater than zero.</value></data>
   <data name="InvalidKeepAliveInterval" xml:space="preserve"><value>The TCP keepalive interval must be greater than zero.</value></data>
   <data name="InvalidKeepAliveRetryCount" xml:space="preserve"><value>The TCP keepalive retry count must be greater than zero.</value></data>
+  <data name="InvalidListenBacklog" xml:space="preserve"><value>The TCP listen backlog must be zero or greater.</value></data>
 </root>

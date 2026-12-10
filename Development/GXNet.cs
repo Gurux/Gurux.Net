@@ -26,6 +26,7 @@
 // --------------------------------------------------------------------------
 
 using Gurux.Net.Enums;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -159,6 +160,10 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
     public int WaitTime { get; set; } = 60000;
     /// <summary>Gets or sets the maximum admitted TCP clients; zero allows an unlimited number.</summary>
     public int MaxClientCount { get; set; }
+    /// <summary>Gets or sets the maximum number of TCP connections waiting to be accepted.</summary>
+    /// <remarks>The default is 128. Zero selects the operating system's default maximum queue length.
+    /// Configure this before opening a server. This option is not persisted in XML or JSON settings.</remarks>
+    public int ListenBacklog { get; set; } = 128;
     /// <summary>Gets or sets whether operating-system TCP keepalive probes are enabled on clients and accepted connections.</summary>
     public bool EnableTcpKeepAlive { get; set; } = true;
     /// <summary>Gets or sets the positive idle time in seconds before the first TCP keepalive probe, where supported.</summary>
@@ -196,6 +201,10 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
         if (MaxClientCount < 0)
         {
             errors.Add(new(nameof(MaxClientCount), "OutOfRange", global::Gurux.Net.Properties.Resources.InvalidMaxClientCount));
+        }
+        if (ListenBacklog < 0)
+        {
+            errors.Add(new(nameof(ListenBacklog), "OutOfRange", global::Gurux.Net.Properties.Resources.InvalidListenBacklog));
         }
         if (WaitTime < -1)
         {
@@ -273,7 +282,17 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
             if (Server)
             {
                 pending.Bind(new IPEndPoint(address, Port));
-                if (Protocol == NetworkType.Tcp) { pending.Listen(128); }
+                if (Protocol == NetworkType.Tcp)
+                {
+                    if (ListenBacklog == 0)
+                    {
+                        pending.Listen();
+                    }
+                    else
+                    {
+                        pending.Listen(ListenBacklog);
+                    }
+                }
             }
             else { await pending.ConnectAsync(new IPEndPoint(address, Port), attempt.Token).ConfigureAwait(false); }
             lock (_admission)
@@ -403,6 +422,8 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
         }
     }
     /// <summary>Publishes socket input while preserving datagram and per-client stream boundaries.</summary>
+    /// <remarks>TCP waits for readability without retaining a receive buffer, then rents a buffer for the data read.
+    /// UDP retains a full datagram buffer. Published payloads own their bytes independently of either buffer.</remarks>
     /// <param name="source">The socket to read.</param>
     /// <param name="peer">The accepted client state, or null for a direct connection.</param>
     /// <param name="currentGeneration">The opening generation that owns this worker.</param>
@@ -410,19 +431,46 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
     /// <returns>A task completing after receive and cleanup finish.</returns>
     async Task ReceiveLoop(Socket source, Peer? peer, long currentGeneration, CancellationToken token)
     {
-        byte[] buffer = new byte[65536];
+        byte[]? datagramBuffer = Protocol == NetworkType.Udp ? new byte[65536] : null;
         try
         {
             while (!token.IsCancellationRequested)
             {
-                int count; string? sender;
-                if (Protocol == NetworkType.Udp && Server)
+                int count;
+                string? sender;
+                byte[] data;
+                if (datagramBuffer != null && Server)
                 {
-                    var result = await source.ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(UseIPv6 ? IPAddress.IPv6Any : IPAddress.Any, 0), token).ConfigureAwait(false);
+                    var result = await source.ReceiveFromAsync(datagramBuffer, SocketFlags.None, new IPEndPoint(UseIPv6 ? IPAddress.IPv6Any : IPAddress.Any, 0), token).ConfigureAwait(false);
                     count = result.ReceivedBytes; sender = result.RemoteEndPoint.ToString();
+                    data = datagramBuffer.AsSpan(0, count).ToArray();
                 }
-                else { count = await source.ReceiveAsync(buffer, SocketFlags.None, token).ConfigureAwait(false); sender = peer?.Address ?? source.RemoteEndPoint?.ToString(); if (count == 0 && Protocol == NetworkType.Tcp) { break; } }
-                byte[] data = buffer.AsSpan(0, count).ToArray();
+                else if (datagramBuffer != null)
+                {
+                    count = await source.ReceiveAsync(datagramBuffer, SocketFlags.None, token).ConfigureAwait(false);
+                    sender = source.RemoteEndPoint?.ToString();
+                    data = datagramBuffer.AsSpan(0, count).ToArray();
+                }
+                else
+                {
+                    // A zero-byte receive signals readability or EOF without pinning a payload buffer.
+                    await source.ReceiveAsync(Memory<byte>.Empty, SocketFlags.None, token).ConfigureAwait(false);
+                    byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
+                    try
+                    {
+                        count = await source.ReceiveAsync(buffer.AsMemory(0, 65536), SocketFlags.None, token).ConfigureAwait(false);
+                        if (count == 0)
+                        {
+                            break;
+                        }
+                        data = buffer.AsSpan(0, count).ToArray();
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(buffer);
+                    }
+                    sender = peer?.Address ?? source.RemoteEndPoint?.ToString();
+                }
                 if (peer != null && Volatile.Read(ref peer.Removed) != 0) { break; }
                 if (peer != null && Volatile.Read(ref peer.Attached) is GXNet child) { AddBytesReceived(count); child.PublishReceived(data, sender); }
                 else if (Protocol == NetworkType.Udp)
@@ -496,6 +544,7 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
     static bool UnsupportedKeepAliveOption(Exception error) => error is NotSupportedException ||
         error is SocketException { SocketErrorCode: SocketError.ProtocolOption or SocketError.OperationNotSupported or SocketError.ProtocolNotSupported or SocketError.SocketNotSupported or SocketError.InvalidArgument };
     /// <summary>Removes and disposes an accepted client once, then closes its attached media and reports disconnection.</summary>
+    /// <remarks>Removal compares both the endpoint and peer atomically so a replacement connection remains tracked.</remarks>
     /// <param name="peer">The accepted client to remove.</param>
     void RemovePeer(Peer peer)
     {
@@ -504,7 +553,7 @@ public class GXNet : GXMediaBase, IGXMediaIconProvider
         {
             if (peer.Removed != 0) { return; }
             peer.Removed = 1;
-            _clients.TryRemove(peer.Address, out _); peer.Socket.Dispose();
+            _clients.TryRemove(new KeyValuePair<string, Peer>(peer.Address, peer)); peer.Socket.Dispose();
             peer.PacketBuffer.Close();
             child = peer.Attached;
         }

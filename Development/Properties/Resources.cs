@@ -67,6 +67,8 @@ internal static class Resources
     internal static string InvalidProtocol => _manager.GetString(nameof(InvalidProtocol), CultureInfo.CurrentUICulture)!;
     /// <summary>Gets the localized message: The maximum client count must be zero or greater.</summary>
     internal static string InvalidMaxClientCount => _manager.GetString(nameof(InvalidMaxClientCount), CultureInfo.CurrentUICulture)!;
+    /// <summary>Gets the localized message: The TCP listen backlog must be zero or greater.</summary>
+    internal static string InvalidListenBacklog => _manager.GetString(nameof(InvalidListenBacklog), CultureInfo.CurrentUICulture)!;
     /// <summary>Gets the localized message: The connection timeout must be -1 or greater.</summary>
     internal static string InvalidWaitTime => _manager.GetString(nameof(InvalidWaitTime), CultureInfo.CurrentUICulture)!;
     /// <summary>Gets the localized message: The TCP keepalive idle time must be greater than zero.</summary>
